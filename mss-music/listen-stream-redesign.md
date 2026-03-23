@@ -1,0 +1,1522 @@
+# 🎵 Listen Stream 系统重构方案（完整版）
+
+> **基于**: p2.md 全面分析报告  
+> **版本**: 2.0  
+> **日期**: 2026-02-26  
+> **原则**: 从零开始设计，充分体现所有改进建议
+
+---
+
+## 📋 目录
+1. [功能建模](#1-功能建模)
+2. [架构设计（融入所有改进）](#2-架构设计)
+3. [技术选型](#3-技术选型)
+4. [实现路线图](#4-实现路线图)
+5. [逐步执行](#5-逐步执行)
+
+---
+
+## 1. 功能建模
+
+### 1.1 核心领域模型
+
+#### 领域1: 身份与认证 (Identity & Auth)
+**技术栈**: Go + PostgreSQL + Redis
+
+**实体模型**:
+```go
+// User 用户实体
+type User struct {
+    ID          string    // UUID
+    Phone       string    // 手机号（唯一）
+    Role        UserRole  // USER | ADMIN | SUPER_ADMIN
+    Disabled    bool      // 是否禁用
+    TokenVersion int      // Token版本号（新增：支持全局撤销）
+    CreatedAt   time.Time
+    UpdatedAt   time.Time
+}
+
+// Device 设备实体
+type Device struct {
+    ID           string    // UUID
+    UserID       string    // 关联用户
+    DeviceID     string    // 客户端生成的设备ID
+    Platform     Platform  // iOS, Android, Web, Desktop, TV
+    RTHash       string    // Refresh Token SHA-256
+    Fingerprint  string    // 设备指纹（新增：异常检测）
+    IPAddress    string    // 绑定IP（新增：严格模式）
+    LastActive   time.Time
+    CreatedAt    time.Time
+}
+
+// SMSVerification 短信验证
+type SMSVerification struct {
+    ID         string
+    Phone      string
+    Code       string    // 6位数字
+    Provider   string    // 使用的SMS提供商（新增：多厂商统计）
+    ExpiresAt  time.Time
+    Verified   bool
+    CreatedAt  time.Time
+}
+
+// SMSRecord 短信发送记录（新增：统计与审计）
+type SMSRecord struct {
+    ID         string
+    Phone      string
+    Provider   string    // aliyun | tencent | twilio
+    Status     string    // sent | failed
+    ErrorMsg   string    // 失败原因
+    CreatedAt  time.Time
+}
+```
+
+**改进点体现**:
+- ✅ **Token版本号**: 支持密钥轮换时全局撤销旧Token
+- ✅ **设备指纹**: 检测异常登录（设备特征突变）
+- ✅ **IP绑定**: 可选的严格模式，Token绑定IP
+- ✅ **SMS统计**: 记录所有发送记录，支持多厂商fallback
+
+---
+
+#### 领域2: API网关与缓存 (API Gateway & Cache)
+**技术栈**: Go + Redis (多级) + Consul
+
+**核心组件**:
+```go
+// CacheLayer 缓存分层（新增：三级缓存）
+type CacheLayer struct {
+    L1 *MemoryCache    // 热点数据，5分钟，最多1000条
+    L2 *RedisCache     // 常规缓存
+    L3 *StaleCache     // 降级缓存
+}
+
+// UpstreamSource 上游源
+type UpstreamSource struct {
+    Name     string    // QQ Music, Joox, NetEase, Kugou
+    BaseURL  string
+    Priority int       // 优先级（新增：多源支持）
+    Enabled  bool
+    RateLimiter *rate.Limiter // 速率限制（新增）
+}
+
+// FallbackChain 降级链（扩展：支持更多源）
+type FallbackChain struct {
+    Sources []*UpstreamSource
+    Breakers map[string]*CircuitBreaker // 熔断器（新增）
+    Tracer   trace.Tracer               // 链路追踪（新增）
+}
+
+// SongMatchRequest 歌曲匹配请求（改进：增加歌手匹配）
+type SongMatchRequest struct {
+    SongID     string
+    SongName   string
+    ArtistName string  // 新增：提高匹配准确度
+    RetryCount int     // 新增：重试计数
+}
+```
+
+**改进点体现**:
+- ✅ **三级缓存**: L1内存 → L2 Redis → L3 Stale降级
+- ✅ **缓存预热**: 启动时加载热点数据（banner, 热门歌单）
+- ✅ **单飞模式**: 使用 `singleflight` 防止缓存击穿
+- ✅ **熔断器**: 每个上游源独立熔断状态
+- ✅ **链路追踪**: OpenTelemetry集成，全链路可观测
+- ✅ **速率限制**: 上游限流，防止被封禁
+- ✅ **多源Fallback**: QQ → Joox → NetEase → Kugou
+- ✅ **智能匹配**: 歌名+歌手名匹配，提高准确度
+- ✅ **重试机制**: 指数退避重试
+
+---
+
+#### 领域3: 用户内容 (User Content)
+**技术栈**: Go + PostgreSQL
+
+**实体模型**:
+```go
+// Favorite 收藏
+type Favorite struct {
+    ID        string
+    UserID    string
+    Type      FavoriteType  // song | album | artist | mv
+    TargetID  string        // 第三方ID
+    DeletedAt *time.Time    // 软删除
+    CreatedAt time.Time
+}
+
+// PlayHistory 播放历史（改进：自动清理策略）
+type PlayHistory struct {
+    ID           string
+    UserID       string
+    SongID       string
+    SongName     string    // 冗余存储（新增：离线显示）
+    ArtistName   string
+    Duration     int       // 播放时长
+    PlayedAt     time.Time
+    // 约束: 每用户最多500条，超出自动删除最早记录
+}
+
+// UserPlaylist 用户歌单
+type UserPlaylist struct {
+    ID        string
+    UserID    string
+    Name      string
+    CoverURL  string
+    IsPublic  bool
+    SongCount int        // 冗余字段（新增：快速查询）
+    DeletedAt *time.Time
+    CreatedAt time.Time
+    UpdatedAt time.Time
+}
+
+// PlaylistSong 歌单-歌曲关联
+type PlaylistSong struct {
+    PlaylistID string
+    SongID     string
+    Position   int
+    AddedAt    time.Time
+}
+```
+
+**改进点体现**:
+- ✅ **自动清理**: Cron定时任务，每用户保留最新500条历史
+- ✅ **冗余存储**: 播放历史存储歌名、歌手名，支持离线显示
+- ✅ **软删除**: 收藏和歌单使用软删除，支持恢复
+
+---
+
+#### 领域4: 实时同步 (Real-time Sync)
+**技术栈**: Go + WebSocket + Redis Pub/Sub
+
+**核心组件**:
+```go
+// WSConnection WebSocket连接（改进：心跳+超时）
+type WSConnection struct {
+    ConnID       string
+    UserID       string
+    DeviceID     string
+    Conn         *websocket.Conn
+    LastPing     time.Time     // 新增：心跳检测
+    PingTimeout  time.Duration // 新增：超时时间
+    SendChan     chan []byte   // 发送队列
+    CloseChan    chan struct{}
+}
+
+// SyncEvent 同步事件（改进：增加ACK机制）
+type SyncEvent struct {
+    ID        string    // 消息ID（新增：支持ACK）
+    EventType string    // favorite.added, playlist.updated, ...
+    UserID    string
+    Data      json.RawMessage
+    AckToken  string    // 新增：客户端需回复此token
+    Timestamp time.Time
+}
+
+// OfflineMessage 离线消息（新增：消息可靠性）
+type OfflineMessage struct {
+    UserID    string
+    Message   *SyncEvent
+    CreatedAt time.Time
+}
+
+// ConnectionLimiter 连接限制器（新增：防止资源耗尽）
+type ConnectionLimiter struct {
+    MaxConnections int       // 最大连接数（如10000）
+    CurrentCount   int32     // 当前连接数（原子操作）
+    Semaphore      chan struct{}
+}
+```
+
+**改进点体现**:
+- ✅ **心跳机制**: 30秒一次Ping/Pong，超时自动断开
+- ✅ **重连策略**: 客户端指数退避重连（1s → 2s → 4s → ... → 30s）
+- ✅ **连接数限制**: 最多10000个并发连接，超出返回503
+- ✅ **离线消息队列**: Redis List存储，上线时拉取
+- ✅ **消息确认机制**: 客户端ACK后删除离线消息
+- ✅ **Redis Pub/Sub**: 跨实例消息广播
+
+---
+
+#### 领域5: 系统配置 (System Config)
+**技术栈**: Go + Consul KV + PostgreSQL + 文件配置
+
+**📐 配置分层架构** (重要):
+
+**1. 基础设施配置 (文件/环境变量)**
+```yaml
+# config/local.yaml - 启动时加载，不支持热更新
+infrastructure:
+  postgres:
+    host: localhost
+    port: 5432
+    database: listen_stream
+    max_connections: 100
+  redis:
+    addresses: [localhost:6379]
+    pool_size: 50
+  service:
+    http_port: 8001
+    grpc_port: 9001
+```
+
+**2. 业务配置 (Consul KV - 支持热更新)**
+```
+listen-stream/
+├── common/jwt_secret         # JWT签名密钥
+├── common/jwt_version        # JWT密钥版本
+├── api/qq_music/base_url     # QQ音乐API地址
+├── api/qq_music/api_key      # API密钥(加密)
+├── sms/aliyun/access_key     # 短信配置(加密)
+└── features/token_ip_binding # 功能开关
+```
+
+**配置模型 (PostgreSQL历史记录)**:
+```go
+// ConfigHistory 配置变更历史（审计用）
+type ConfigHistory struct {
+    ID         string
+    Key        string          // Consul KV key
+    OldValue   []byte          // 旧值(加密)
+    NewValue   []byte          // 新值(加密)
+    ChangedBy  string          // 管理员ID
+    ChangedAt  time.Time
+    Version    int             // 版本号
+    Rollbackable bool          // 是否可回滚
+}
+```
+
+**配置中心架构**:
+```
+┌─────────────────────────────────────────────────┐
+│          应用服务启动流程                        │
+│  1. 读取 config/local.yaml (PostgreSQL/Redis)  │
+│  2. 连接 Consul                                 │
+│  3. 读取业务配置(30s缓存)                       │
+│  4. Watch配置变更                               │
+└─────────────────┬───────────────────────────────┘
+                  │
+                  ▼
+┌─────────────────────────────────────────────────┐
+│          Consul KV (业务配置存储)               │
+│  • 热更新支持                                    │
+│  • Watch机制                                    │
+└─────────────────┬───────────────────────────────┘
+                  │
+                  │ 管理员修改
+                  ▼
+┌─────────────────────────────────────────────────┐
+│          admin-svc                              │
+│  1. 写入Consul KV                               │
+│  2. 写入PostgreSQL历史                          │
+│  3. 发布Redis Pub/Sub通知                       │
+└─────────────────┬───────────────────────────────┘
+                  │
+                  │ "config:changed"
+                  ▼
+        所有服务清除缓存 → 立即生效
+```
+
+**改进点体现**:
+- ✅ **配置分层**: 基础设施(文件) + 业务配置(Consul)
+- ✅ **热更新**: Consul KV + Watch机制
+- ✅ **版本控制**: PostgreSQL记录所有变更历史
+- ✅ **变更通知**: Redis Pub/Sub实时广播
+- ✅ **敏感加密**: API密钥、SMS配置AES-256-GCM加密
+- ✅ **容错机制**: Consul不可用时使用本地缓存
+
+---
+
+#### 领域6: 管理与审计 (Admin & Audit)
+**技术栈**: Go + PostgreSQL + React
+
+**审计模型**:
+```go
+// AdminUser 管理员（改进：双因素认证）
+type AdminUser struct {
+    ID           string
+    Username     string
+    PasswordHash string          // Argon2id
+    Role         AdminRole        // SUPER_ADMIN | ADMIN
+    TOTPSecret   string           // 2FA密钥（可选）
+    TOTPEnabled  bool             // 新增：是否启用2FA
+    Disabled     bool
+    LastLoginAt  *time.Time       // 新增：最后登录时间
+    LastLoginIP  string           // 新增：最后登录IP
+    CreatedAt    time.Time
+    UpdatedAt    time.Time
+}
+
+// OperationLog 操作日志（改进：结构化+告警）
+type OperationLog struct {
+    ID          string
+    AdminID     string
+    Action      string           // USER_DISABLED, CONFIG_UPDATED, ...
+    TargetType  string           // user | config | device
+    TargetID    string
+    BeforeData  json.RawMessage  // 结构化JSON
+    AfterData   json.RawMessage
+    RequestID   string           // 新增：关联请求链路
+    IPAddress   string
+    UserAgent   string
+    Status      string           // success | failed
+    ErrorMsg    string           // 失败原因
+    CreatedAt   time.Time
+}
+
+// DailyStats 每日统计（新增：定时聚合）
+type DailyStats struct {
+    Date            time.Time  // PK
+    TotalUsers      int
+    ActiveUsers     int        // 当日活跃
+    NewUsers        int        // 新注册
+    TotalFavorites  int
+    TotalPlaylists  int
+    TotalHistory    int
+    SMSSentCount    int        // 新增：短信发送统计
+    SMSFailedCount  int
+    APICallCount    int        // 新增：API调用统计
+    ErrorRate       float64    // 新增：错误率
+}
+
+// AnomalousActivity 异常活动告警（新增）
+type AnomalousActivity struct {
+    ID          string
+    Type        string    // mass_disable | jwt_change_offhours | ...
+    AdminID     string
+    Description string
+    Severity    string    // low | medium | high | critical
+    NotificationSent bool
+    CreatedAt   time.Time
+}
+```
+
+**改进点体现**:
+- ✅ **操作审计详情**: 结构化JSON，支持精确查询
+- ✅ **异常操作告警**: 自动检测可疑行为（大量禁用、非工作时间修改配置）
+- ✅ **审计日志导出**: CSV/Excel格式，支持合规审查
+- ✅ **定时聚合**: 每日凌晨统计，Dashboard秒级响应
+- ✅ **实时指标**: Redis存储当日实时数据
+- ✅ **双因素认证**: 管理员可选TOTP
+
+---
+
+## 2. 架构设计（融入所有改进）
+
+### 2.1 服务拓扑（包含服务治理）
+
+```
+┌───────────────────────────────────────────────────────────────────┐
+│                        客户端层                                    │
+│   ┌───────────┐  ┌───────────┐  ┌───────────┐  ┌───────────┐    │
+│   │  Mobile   │  │  Desktop  │  │    Web    │  │  TV App   │    │
+│   │   (Flutter)│  │ (Flutter) │  │  (React)  │  │(Flutter)  │    │
+│   └─────┬─────┘  └─────┬─────┘  └─────┬─────┘  └─────┬─────┘    │
+└─────────┼──────────────┼──────────────┼──────────────┼───────────┘
+          │              │              │              │
+          └──────────────┴──────────────┴──────────────┘
+                         │
+                  HTTPS + JWT Bearer
+                         │
+┌────────────────────────┼──────────────────────────────────────────┐
+│                  服务网格层 (可选)                                 │
+│         ┌──────────────────────────────────┐                      │
+│         │    Istio / Linkerd (可选)        │                      │
+│         │    - 服务网格                     │                      │
+│         │    - mTLS                        │                      │
+│         │    - 流量控制                     │                      │
+│         └──────────────────────────────────┘                      │
+└────────────────────────┼──────────────────────────────────────────┘
+                         │
+┌────────────────────────┼──────────────────────────────────────────┐
+│              服务治理层（新增）                                     │
+│                        │                                           │
+│  ┌─────────────────────┴───────────────────────────────────────┐ │
+│  │                   Consul (服务注册中心)                       │ │
+│  │  • Service Registry (服务注册与发现)                         │ │
+│  │  • Health Check (健康检查)                                   │ │
+│  │  • KV Store (配置中心)                                       │ │
+│  └───────────────────────────────────────────────────────────────┘ │
+│                                                                     │
+│  ┌──────────────────────────────────────────────────────────────┐ │
+│  │          OpenTelemetry Collector (链路追踪)                  │ │
+│  │  • Trace: 分布式追踪                                         │ │
+│  │  • Metrics: 指标收集                                         │ │
+│  │  • Logs: 日志收集                                            │ │
+│  └────────────────┬─────────────────────────────────────────────┘ │
+│                   │                                                │
+│                   ▼                                                │
+│  ┌──────────────────────────────────────────────────────────────┐ │
+│  │                  Jaeger (分布式追踪存储)                      │ │
+│  └──────────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────────────┘
+                         │
+┌────────────────────────┼──────────────────────────────────────────┐
+│                  API 网关层                                        │
+│  ┌─────────────────────┴───────────────────────────────────────┐ │
+│  │        proxy-svc :8002(HTTP) :9002(gRPC)                    │ │
+│  │        对外HTTP REST / 对内gRPC Client                       │ │
+│  │  ┌─────────────────────────────────────────────────────────┐│ │
+│  │  │ Middleware Stack:                                       ││ │
+│  │  │  1. 请求ID注入 (X-Request-ID)                           ││ │
+│  │  │  2. 链路追踪 (OpenTelemetry)                            ││ │
+│  │  │  3. 速率限制 (IP + User 双维度)                         ││ │
+│  │  │  4. JWT验证 (无DB查询，验证签名+过期+版本)             ││ │
+│  │  │  5. 安全头 (CORS, CSP, X-Frame-Options)                ││ │
+│  │  └─────────────────────────────────────────────────────────┘│ │
+│  │                                                               │ │
+│  │  ┌─────────────────────────────────────────────────────────┐│ │
+│  │  │ 三级缓存:                                                ││ │
+│  │  │  L1: MemoryCache (1000条, 5分钟)                        ││ │
+│  │  │  L2: RedisCache (常规TTL)                               ││ │
+│  │  │  L3: StaleCache (降级)                                  ││ │
+│  │  │  + SingleFlight (防缓存击穿)                            ││ │
+│  │  └─────────────────────────────────────────────────────────┘│ │
+│  │                                                               │ │
+│  │  ┌─────────────────────────────────────────────────────────┐│ │
+│  │  │ 上游管理:                                                ││ │
+│  │  │  - QQ Music API (熔断器保护)                            ││ │
+│  │  │  - Joox API (Fallback 1)                                ││ │
+│  │  │  - NetEase API (Fallback 2)                             ││ │
+│  │  │  - Kugou API (Fallback 3)                               ││ │
+│  │  │  - 每源独立速率限制 (20 req/s)                           ││ │
+│  │  │  - 指数退避重试 (最多3次)                                ││ │
+│  │  └─────────────────────────────────────────────────────────┘│ │
+│  └───────────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────────────┘
+                         │
+          ┌──────────────┼──────────────┐
+          │     gRPC内部通信（高性能）    │
+          │    Protobuf + HTTP/2        │
+          │              │              │
+          ▼              ▼              ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                     业务服务层                                       │
+│                                                                      │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐             │
+│  │  auth-svc    │  │  user-svc    │  │  sync-svc    │             │
+│  │ :8001(HTTP)  │  │ :8003(HTTP)  │  │ :8004(HTTP)  │             │
+│  │ :9001(gRPC)  │  │ :9003(gRPC)  │  │ :9004(gRPC)  │             │
+│  │    :8001     │  │    :8003     │  │    :8004     │             │
+│  │              │  │              │  │              │             │
+│  │ • 手机登录   │  │ • 收藏管理   │  │ • WebSocket  │             │
+│  │ • JWT签发    │  │ • 歌单管理   │  │ • 实时推送   │             │
+│  │ • 设备管理   │  │ • 播放历史   │  │ • 离线消息   │             │
+│  │ • 多厂商SMS  │  │ • Cron清理   │  │ • 心跳检测   │             │
+│  │ • Token版本  │  │              │  │ • 连接限制   │             │
+│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘             │
+│         │                 │                 │                      │
+│         │  Consul服务发现 │                 │                      │
+│         │  ◄──────────────┼─────────────────┘                      │
+│         │                 │                                        │
+│         └─────────────────┴─────────┐                              │
+│                                     │                              │
+│  ┌──────────────────────────────────┴─────────────────────────┐   │
+│  │              共享数据层                                      │   │
+│  │                                                              │   │
+│  │  ┌────────────────────┐  ┌────────────────────┐            │   │
+│  │  │   PostgreSQL       │  │   Redis Cluster    │            │   │
+│  │  │     :5432          │  │     :6379          │            │   │
+│  │  │                    │  │                    │            │   │
+│  │  │ • 主从复制         │  │ • 缓存             │            │   │
+│  │  │ • pgBouncer连接池  │  │ • RT存储           │            │   │
+│  │  │ • 自动备份         │  │ • Pub/Sub          │            │   │
+│  │  │ • 慢查询监控       │  │ • 离线消息队列     │            │   │
+│  │  └────────────────────┘  └────────────────────┘            │   │
+│  └──────────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────────┘
+                         │
+                         │ (独立网络)
+                         │
+┌────────────────────────┼──────────────────────────────────────────┐
+│                   管理端层                                          │
+│  ┌─────────────────────┴──────────────────────────────────────┐   │
+│  │                admin-svc :8005                              │   │
+│  │  ┌──────────────────────────────────────────────────────┐  │   │
+│  │  │ • 系统初始化                                          │  │   │
+│  │  │ • 配置管理 (Consul + PostgreSQL双存储)              │  │   │
+│  │  │ • 用户管理                                            │  │   │
+│  │  │ • 审计日志 (结构化 + 异常告警)                       │  │   │
+│  │  │ • 数据统计 (定时聚合 + 实时指标)                     │  │   │
+│  │  │ • 双因素认证 (TOTP)                                  │  │   │
+│  │  └──────────────────────────────────────────────────────┘  │   │
+│  └─────────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────────┘
+                         │
+                         ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                    可观测性平台（新增）                              │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐             │
+│  │  Prometheus  │  │    Grafana   │  │   ELK Stack  │             │
+│  │  (指标收集)  │  │   (可视化)   │  │   (日志分析) │             │
+│  └──────────────┘  └──────────────┘  └──────────────┘             │
+│                                                                      │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐             │
+│  │   Jaeger     │  │ AlertManager │  │   PagerDuty  │             │
+│  │ (链路追踪)   │  │  (告警管理)  │  │  (值班通知)  │             │
+│  └──────────────┘  └──────────────┘  └──────────────┘             │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 2.2 关键改进点对照表
+
+| 改进类别 | 原问题 | 新架构解决方案 | 对应组件 |
+|---------|--------|---------------|---------|
+| **服务治理** | 无服务注册 | Consul服务注册与发现 | Consul |
+| | 无熔断保护 | 每个上游源独立熔断器 | proxy-svc/CircuitBreaker |
+| | 无链路追踪 | OpenTelemetry全链路追踪 | OTel Collector + Jaeger |
+| **缓存优化** | 单层缓存 | 三级缓存（内存+Redis+Stale） | proxy-svc/CacheLayer |
+| | 无缓存预热 | 启动时预加载热点数据 | proxy-svc/WarmupService |
+| | 缓存击穿 | SingleFlight防并发击穿 | proxy-svc/singleflight |
+| **配置管理** | 配置分散 | Consul KV统一配置中心 | Consul + ConfigService |
+| | 无版本控制 | 配置版本号+历史记录 | SystemConfig.Version |
+| | 变更延迟 | Redis Pub/Sub实时推送 | ConfigChangeNotification |
+| **播放优化** | 匹配不准 | 歌名+歌手名双重匹配 | SongMatchRequest |
+| | 无重试 | 指数退避重试（最多3次） | proxy-svc/RetryLogic |
+| | 单一源 | 4源Fallback链（QQ→Joox→NetEase→Kugou） | FallbackChain |
+| **WebSocket** | 无心跳 | 30秒心跳+超时检测 | WSConnection.Heartbeat |
+| | 连接泄漏 | 连接数限制（10000） | ConnectionLimiter |
+| | 消息丢失 | 离线消息队列+ACK机制 | OfflineMessage + AckToken |
+| **SMS优化** | 单厂商 | 多厂商Fallback（阿里→腾讯→Twilio） | SMSService.FallbackChain |
+| | 无统计 | SMS发送记录表 | SMSRecord |
+| **Token安全** | 无版本控制 | Token版本号，支持全局撤销 | User.TokenVersion |
+| | 无IP绑定 | 可选严格模式，Token绑定IP | JWT.Claims.ClientIP |
+| | 无指纹 | 设备指纹检测异常登录 | Device.Fingerprint |
+| **审计增强** | 简单日志 | 结构化JSON+RequestID | OperationLog.RequestID |
+| | 无告警 | 异常行为自动检测 | AnomalousActivity |
+| | 无导出 | CSV/Excel导出功能 | admin-svc/ExportHandler |
+| **统计优化** | 实时查询慢 | 定时聚合+预计算表 | DailyStats + CronJob |
+| | 无实时指标 | Redis存储当日指标 | daily:stats:{metric} |
+| **速率限制** | 无限流 | IP+User双维度限流 | RateLimiter (全局+用户) |
+| | 上游无限制 | 每源独立速率限制（20 req/s） | UpstreamSource.RateLimiter |
+| **安全增强** | 无2FA | 管理员可选TOTP | AdminUser.TOTPSecret |
+| | 日志敏感 | 自动脱敏（手机号、Token） | logger.MaskSensitive |
+
+---
+
+## 3. 技术选型
+
+### 3.1 后端服务技术栈
+
+```yaml
+编程语言:
+  主语言: Go 1.23.0
+  原因: 高性能、并发友好、部署简单
+
+Web框架:
+  框架: Gin 1.10.0
+  原因: 轻量、性能优异、社区活跃
+
+RPC框架:
+  框架: gRPC 1.60.0
+  协议: Protocol Buffers v3
+  用途: 服务间内部通信（高性能）
+  优势:
+    - 性能优异（Protobuf + HTTP/2）
+    - 类型安全（自动生成代码）
+    - 流式传输（双向流支持）
+    - 连接复用（HTTP/2多路复用）
+  库:
+    - google.golang.org/grpc
+    - google.golang.org/protobuf
+  说明: 客户端→服务端用HTTP REST，服务间用gRPC
+
+数据库:
+  主库: PostgreSQL 15
+    - 主从复制（1主2从）
+    - pgBouncer连接池
+    - TimescaleDB扩展（时序数据）
+  缓存: Redis 7 Cluster
+    - 3主3从配置
+    - 持久化: AOF + RDB
+  
+消息队列:
+  方案: Redis Pub/Sub
+  备选: NATS（如需更强消息保证）
+
+服务注册:
+  方案: Consul 1.17
+  功能:
+    - Service Registry
+    - Health Check
+    - KV Store (配置中心)
+    - DNS集成
+
+链路追踪:
+  收集: OpenTelemetry SDK
+  存储: Jaeger
+  协议: OTLP
+
+熔断器:
+  库: sony/gobreaker
+  配置: 5次失败触发，30秒半开
+
+缓存击穿防护:
+  库: golang.org/x/sync/singleflight
+
+速率限制:
+  库: uber-go/ratelimit (上游)
+  库: ulule/limiter (用户)
+
+WebSocket:
+  库: gorilla/websocket
+
+认证:
+  JWT: golang-jwt/jwt/v5
+  密码哈希: golang.org/x/crypto/argon2
+  2FA: pquerna/otp (TOTP)
+
+日志:
+  库: uber-go/zap
+  格式: JSON结构化
+  输出: Stdout + Elasticsearch
+
+指标:
+  库: prometheus/client_golang
+  导出: /metrics endpoint
+
+配置:
+  库: spf13/viper
+  来源: 环境变量 + Consul KV
+
+数据库ORM:
+  方案: sqlc (代码生成)
+  原因: 类型安全、零反射、高性能
+
+数据库迁移:
+  工具: golang-migrate/migrate
+
+测试:
+  单元: testing + testify/assert
+  Mock: golang/mock
+  集成: testcontainers-go
+```
+
+### 3.2 客户端技术栈
+
+```yaml
+移动/桌面端:
+  框架: Flutter 3.22.0+
+  语言: Dart 3.3.0+
+  
+状态管理:
+  库: riverpod 2.6.1
+  原因: 编译时安全、可测试
+
+网络:
+  库: dio 5.7.0
+  拦截器:
+    - JWT自动刷新
+    - 请求重试
+    - 日志记录
+
+音频:
+  播放: just_audio 0.9.42
+  后台: audio_service 0.18.15
+
+WebSocket:
+  库: web_socket_channel 3.0.1
+  
+本地存储:
+  Token: flutter_secure_storage
+  缓存: sqflite (ETag)
+
+路由:
+  库: go_router 14.6.2
+
+UI:
+  库: 原生Material + 自定义组件
+  响应式: responsive_framework
+```
+
+### 3.3 管理后台技术栈
+
+```yaml
+前端框架:
+  库: React 19.0.0
+  构建: Vite 6.0.11
+  语言: TypeScript 5.7.3
+
+状态管理:
+  全局: Zustand 5.0.3
+  服务端: TanStack Query 5.65.1
+
+UI库:
+  组件: Radix UI (headless)
+  样式: Tailwind CSS 4.0.6
+  图表: Recharts 2.15.0
+
+路由:
+  库: React Router 7.1.3
+
+HTTP:
+  库: Axios 1.7.9
+  拦截器: JWT自动刷新
+
+表单:
+  库: React Hook Form + Zod
+```
+
+### 3.4 基础设施技术栈
+
+```yaml
+容器化:
+  运行时: Docker 24+
+  编排: Kubernetes 1.28+
+  镜像: Alpine Linux (最小化)
+
+监控:
+  指标: Prometheus + Grafana
+  日志: ELK (Elasticsearch + Logstash + Kibana)
+  追踪: Jaeger
+  告警: AlertManager + PagerDuty
+
+CI/CD:
+  工具: GitHub Actions
+  流程:
+    1. 代码推送 → 自动测试
+    2. 测试通过 → 构建镜像
+    3. 自动部署到 Staging
+    4. 手动审批 → 生产发布
+
+负载均衡:
+  工具: Nginx / Kubernetes Ingress
+  功能:
+    - SSL终止
+    - HTTP/2
+    - 速率限制
+    - 黑名单
+
+服务网格（可选）:
+  工具: Istio / Linkerd
+  功能:
+    - mTLS
+    - 流量管理
+    - 熔断
+    - 重试
+
+备份:
+  数据库: 每日全量 + WAL归档
+  Redis: RDB每小时 + AOF实时
+  对象存储: 版本控制
+
+安全:
+  TLS: Let's Encrypt自动续期
+  WAF: Cloudflare / AWS WAF
+  密钥: Vault / AWS Secrets Manager
+```
+
+---
+
+## 4. 实现路线图
+
+### 阶段1: 基础设施（第1-2周）
+
+#### 步骤0: Protobuf接口定义 + gRPC封装 ⭐️ 新增
+**文件**: `server/shared/proto/` + `server/shared/pkg/grpc/`
+
+**目标**: 建立高性能服务间通信基础设施
+
+**核心内容**:
+1. **Protobuf定义**:
+   - `auth/v1/auth.proto`: 认证服务(VerifyToken, RefreshToken, RevokeToken, RevokeDevice)
+   - `user/v1/user.proto`: 用户内容服务(收藏、歌单、历史)
+**⚠️ 重要**: 步骤0不涉及配置传递，配置通过Consul KV + 文件管理
+
+   - `sync/v1/sync.proto`: 同步服务(TriggerSync, GetOfflineMessages)
+   - `admin/v1/admin.proto`: 管理服务接口
+
+2. **gRPC工具库**:
+   - `client.go`: 客�端封装(连接池、重试、服务发现)
+   - `server.go`: 服务端封装(健康检查、优雅关闭)
+   - `interceptor/`: 拦截器(日志、追踪、恢复、认证、限流)
+   - `errors.go`: 错误转换(gRPC Status ↔ 业务错误)
+
+**架构决策**:
+- 客户端→服务端: HTTP REST(易用性)
+- 服务间: gRPC(性能优先，延迟降低10x)
+- 双端口: HTTP :800x + gRPC :900x
+
+**完成标准**:
+- [ ] 所有.proto文件定义完成并生成Go代码
+- [ ] gRPC工具库单元测试覆盖率 ≥ 80%
+- [ ] 性能测试: gRPC调用P99延迟 < 5ms
+- [ ] Mock测试: 客户端-服务端通信正常
+
+**详细设计**: 见 [step0-grpc-design.md](step0-grpc-design.md)
+
+---
+
+#### 步骤1: 共享库 - 加密工具
+**文件**: `server/shared/pkg/crypto/`
+- `aes.go`: AES-256-GCM加密解密
+- `hash.go`: Argon2id密码哈希
+- `keygen.go`: 密钥生成
+- `mask.go`: 敏感数据脱敏（新增）
+
+**测试标准**:
+- [ ] 单元测试覆盖率 ≥ 90%
+- [ ] 加密后解密还原成功
+- [ ] 密码哈希时间 < 500ms
+
+#### 步骤2: 共享库 - 配置服务 ⭐️ 优先级提升
+**文件**: `server/shared/pkg/config/`
+
+**📐 配置分层策略**:
+1. **基础设施配置** (文件/环境变量): PostgreSQL、Redis连接信息
+2. **业务配置** (Consul KV): JWT密钥、API密钥、SMS配置、功能开关
+
+**核心文件**:
+- `file.go`: 加载config/local.yaml (PostgreSQL/Redis配置)
+- `consul.go`: Consul KV配置服务(业务配置)
+- `cache.go`: 30秒本地缓存
+- `watcher.go`: 配置变更监听（新增）
+- `types.go`: 配置结构定义
+- `validator.go`: 配置验证
+
+**Consul KV结构**:
+```
+listen-stream/
+├── common/              # 共享配置
+│   ├── jwt_secret
+│   ├── jwt_version
+│   └── aes_key
+├── api/                 # 第三方API
+│   ├── qq_music/
+│   ├── joox/
+│   └── netease/
+├── sms/                 # 短信配置
+│   ├── aliyun/
+│   └── tencent/
+└── features/            # 功能开关
+```
+
+**配置变更流程**:
+```
+管理员修改配置 → Consul KV + PostgreSQL历史
+    ↓
+发布 Redis Pub/Sub 通知
+    ↓
+所有服务清除缓存 → 立即生效
+```
+
+**测试标准**:
+- [ ] 基础设施配置从文件加载成功
+- [ ] 业务配置从Consul读取成功
+- [ ] 配置变更通知<1秒生效
+- [ ] 本地缓存30秒TTL正常工作
+- [ ] 敏感配置加密存储
+
+**详细设计**: 见 [config-management-strategy.md](config-management-strategy.md)
+
+#### 步骤3: 共享库 - 日志工具
+**文件**: `server/shared/pkg/logger/`
+- `zap.go`: Zap封装
+- `otel.go`: OpenTelemetry集成（新增）
+- `mask.go`: 自动脱敏字段
+
+**测试标准**:
+- [ ] 结构化JSON输出
+- [ ] 手机号自动脱敏
+- [ ] TraceID自动注入
+
+#### 步骤4: 共享库 - 数据库封装
+**文件**: `server/shared/pkg/db/`
+- `postgres.go`: PostgreSQL连接池
+- `migration.go`: 迁移工具
+- `health.go`: 健康检查
+
+**测试标准**:
+- [ ] 主从读写分离
+- [ ] 连接池正常工作
+
+#### 步骤5: 共享库 - Redis封装
+**文件**: `server/shared/pkg/redis/`
+- `client.go`: Redis客户端
+- `pubsub.go`: Pub/Sub封装
+- `keys.go`: 键命名规范
+- `singleflight.go`: 缓存击穿保护（新增）
+
+**测试标准**:
+- [ ] Cluster模式支持
+- [ ] Pub/Sub消息传递正常
+
+#### 步骤6: 共享库 - 其他工具
+**文件**:
+- `server/shared/pkg/errors/`: 统一错误定义
+- `server/shared/pkg/httputil/`: HTTP工具（RequestID、响应格式）
+- `server/shared/pkg/jwt/`: JWT工具
+- `server/shared/pkg/telemetry/`: OpenTelemetry封装（新增）
+- `server/shared/pkg/breaker/`: 熔断器封装（新增）
+- `server/shared/pkg/limiter/`: 速率限制（新增）
+
+---
+
+### 阶段2: 认证服务（第3-4周）
+
+#### 步骤7: auth-svc - 领域层
+**文件**: `server/services/auth-svc/internal/domain/`
+- `user.go`: User实体 + TokenVersion字段
+- `device.go`: Device实体 + Fingerprint字段
+- `sms.go`: SMSVerification实体
+- `sms_record.go`: SMSRecord实体（新增）
+
+#### 步骤8: auth-svc - 仓储层
+**文件**: `server/services/auth-svc/internal/repository/`
+- `user_repo.go`: 用户数据访问
+- `device_repo.go`: 设备管理（最多5台限制）
+- `sms_repo.go`: 短信记录
+- SQL文件: `internal/repository/queries/` (sqlc生成)
+
+#### 步骤9: auth-svc - SMS服务（多厂商）
+**文件**: `server/services/auth-svc/internal/service/sms/`
+- `provider.go`: SMS提供商接口
+- `aliyun.go`: 阿里云SMS
+- `tencent.go`: 腾讯云SMS
+- `twilio.go`: Twilio SMS（新增）
+- `fallback.go`: Fallback链逻辑（新增）
+- `stats.go`: 发送统计（新增）
+
+**改进点**:
+- 支持3个SMS提供商
+- 自动Fallback
+- 记录所有发送日志
+
+#### 步骤10: auth-svc - JWT服务（版本控制）
+**文件**: `server/services/auth-svc/internal/service/jwt_service.go`
+- 签发Token时注入TokenVersion
+- 验证Token时检查版本号
+- 支持IP绑定（可选）
+
+#### 步骤11: auth-svc - 设备管理服务
+**文件**: `server/services/auth-svc/internal/service/device_service.go`
+- 设备注册（生成指纹）
+- 设备限制（最多5台）
+- 异常检测（指纹突变）
+
+#### 步骤12: auth-svc - gRPC服务实现 + HTTP处理层
+**gRPC服务** (内部调用 - 高性能):
+- `internal/grpc/auth_server.go`: 实现AuthService接口
+  - `VerifyToken()`: Token验证（proxy-svc高频调用）
+  - `RefreshToken()`: Token刷新
+  - `RevokeToken()`: 撤销Token
+  - `RevokeDevice()`: 踢出设备
+
+**HTTP处理层** (客户端调用):
+- `internal/handler/login_handler.go`: 发送验证码 + 验证登录
+- `internal/handler/device_handler.go`: 设备列表（查询用）
+
+#### 步骤13: auth-svc - 中间件
+**文件**: `server/servic双端口启动 + 服务注册
+**文件**: `server/services/auth-svc/cmd/main.go`
+- HTTP服务器(:8001) - 客户端接口
+- gRPC服务器(:9001) - 内部接口
+- 注册到Consul(两个端口)
+- 健康检查: HTTP `/health` + gRPC `grpc.health.v1.Health`
+- 优雅关闭(等待请求完成)
+#### 步骤14: auth-svc - 服务注册
+**文件**: `server/services/auth-svc/cmd/main.go`
+- 启动时注册到Consul
+- 健康检查端点: `/health`
+- 优雅关闭
+
+---
+
+### 阶段3: API网关（第5周）
+
+#### 步骤15: proxy-svc - 三级缓存
+**文件**: `server/services/proxy-svc/internal/cache/`
+- `layer.go`: 缓存分层抽象
+- `memory.go`: L1内存缓存（LRU, 1000条）
+- `redis.go`: L2 Redis缓存
+- `stale.go`: L3 降级缓存
+- `singleflight.go`: 缓存击穿保护
+- `warmup.go`: 预热逻辑（新增）
+
+**改进点**:
+- 三级缓存串联
+- 启动时预加载热点数据（banner、热门歌单）
+- SingleFlight防止缓存击穿
+
+#### 步骤16: proxy-svc - 上游客户端（熔断+重试）
+**文件**: `server/services/proxy-svc/internal/upstream/`
+- `client.go`: HTTP客户端基类
+- `qq_music.go`: QQ Music API
+- `breaker.go`: 熔断器集成（新增）
+- `retry.go`: 指数退避重试（新增）
+- `rate_limiter.go`: 上游速率限制（新增）
+
+**改进点**:
+- 每个上游独立熔断器（5次失败触发）
+- 指数退避重试（最多3次）
+- 速率限制（20 req/s per源）
+
+#### 步骤17: proxy-svc - Fallback链（4源）
+**文件**: `server/services/proxy-svc/internal/handler/`
+- `song_handler.go`: 播放URL获取
+  - 智能匹配（歌名+歌手名）
+  - 4源Fallback: QQ → Joox → NetEase → Kugou -> bilibili
+  - 每源重试3次
+- `fallback_chain.go`: gRPC客户端 + 中间件栈
+**gRPC客户端集成**:
+- `internal/client/auth_client.go`: auth-svc gRPC客户端
+- `internal/client/user_client.go`: user-svc gRPC客户端
+- `internal/client/pool.go`: 连接池管理
+
+**中间件栈**:
+- `internal/middleware/request_id.go`: 注入X-Request-ID
+- `internal/middleware/telemetry.go`: OpenTelemetry追踪
+- `internal/middleware/rate_limiter.go`: IP + User双维度限流
+- `internal/middleware/jwt. + 服务发现
+**文件**: `server/services/proxy-svc/cmd/main.go`
+- HTTP路由配置(Gin)
+- gRPC客户端初始化(auth-svc:9001, user-svc:9003)
+- Consul DNS服务发现
+- gRPC连接健康检查
+- HTTP健康检查端点
+#### 步骤19: proxy-svc - 路由转发
+**文件**: `server/services/proxy-svc/cmd/main.go`
+- 路由配置
+- 内部服务发现（Consul DNS）
+- 健康检查
+
+---
+
+### 阶段4: 用户内容服务（第6-7周）
+
+#### 步骤20: user-svc - 领域层
+**文件**: `server/services/user-svc/internal/domain/`
+- `favorite.go`: 收藏实体（软删除）
+- `history.go`: 播放历史实体（带歌名冗余）
+- `playlist.go`: 歌单实体（带歌曲计数）
+- `playlist_song.go`: 歌单-歌曲关联
+
+#### 步骤21: user-svc - 仓储层
+**文件**: `server/services/user-svc/internal/repository/`
+- `favorite_repo.go`: 收藏CRUD + 软删除
+- `history_repo.go`: 历史CRUD + 清理逻辑
+- `playlist_repo.go`: 歌单CRUD
+- SQL: sqlc生成
+
+#### 步骤22: user-svc - gRPC服务 + HTTP处理层
+**gRPC服务** (内部调用):
+- `internal/grpc/user_server.go`: 实现UserService接口
+  - 收藏: AddFavorite, RemoveFavorite, ListFavorites
+  - 历史: AddHistory, ListHistory
+  - 歌单: CreatePlaylist, UpdatePlaylist, DeletePlaylist, ListPlaylists
+
+**HTTP处理层** (客户端调用):
+- `internal/handler/favorite_handler.go`: 收藏HTTP API
+- `internal/handler/history_handler.go`: 历史HTTP API
+- `internal/handler/playlist_handler.go`: 歌单HTTP 管理
+- `cleanup_service.go`: Cron清理任务（新增）
+
+#### 步骤23: user-svc - HTTP处理层
+**文件**: `server/services/user-svc/internal/handler/`
+- `favorite_handler.go`: 收藏API
+- `history_handler.go`: 历史API
+- `playlist_handler.go`: 歌单API
+
+#### 步骤24: user-svc - Cron任务
+**文件**: `server/services/user-svc/internal/cron/cron.go`
+- 每日凌晨2点执行
+- 清理超过500条的历史记录
+- 记录清理统计
+
+---
+
+### 阶段5: 实时同步服务（第8周）
+
+#### 步骤25: sync-svc - WebSocket管理（心跳+限制）
+**文件**: `server/services/sync-svc/internal/ws/`
+- `connection.go`: 连接对象（增加心跳字段）
+- `manager.go`: 连接管理器
+- `heartbeat.go`: 心跳检测（30秒）（新增）
+- `limiter.go`: 连接数限制（10000）（新增）
+- `room.go`: 房间管理（按UserID分组）
+
+**改进点**:
+- 30秒心跳检测，超时自动断开
+- 最多10000并发连接
+- 优雅关闭
+
+#### 步骤26: sync-svc - 离线消息（队列+ACK）
+**文件**: `server/services/sync-svc/internal/offline/`
+- `queue.go`: Redis List离线队列
+- `message.go`: 消息结构（含AckToken）
+- `ack.go`: ACK确认逻辑（新增）
+
+**改进点**:
+- 离线消息存储到Redis List
+- 客户端上线时拉取
+- 支持消息确认（ACK后删除）
+
+#### 步骤27: sync-svc - Redis Pub/Sub集成
+**文件**: `server/services/sync-svc/internal/pubsub/`
+- `subscriber.go`: 订阅用户频道
+- `publisher.go`: 发布同步事件
+- 跨实例消息广播
+
+#### 步骤28: sync-svc - HTTP + WebSocket处理
+**文件**: `server/services/sync-svc/internal/handler/`
+- `ws_handler.go`: WebSocket升级 + 消息处理
+- `event_handler.go`: HTTP接口（触发同步事件）
+
+---
+
+### 阶段6: 管理服务（第9-10周）
+
+#### 步骤29: admin-svc - 管理员认证（2FA）
+**文件**: `server/services/admin-svc/internal/domain/`
+- `admin_user.go`: 管理员实体（增加TOTP字段）
+- `operation_log.go`: 操作日志（结构化）
+- `daily_stats.go`: 每日统计（新增）
+- `anomalous_activity.go`: 异常活动（新增）
+
+#### 步骤30: admin-svc - 双因素认证
+**文件**: `server/services/admin-svc/internal/service/totp_service.go`
+- 生成TOTP密钥
+- 验证TOTP码
+- 二维码生成
+
+
+**配置分层**:
+- 基础设施配置(PostgreSQL/Redis): **不可通过管理后台修改**
+- 业务配置(JWT/API/SMS): 通过管理后台修改
+
+**操作流程**:
+- 读取: 从Consul KV读取(带缓存)
+- 写入: 
+  1. 验证配置格式
+  2. 写入Consul KV
+  3. 写入PostgreSQL历史记录
+  4. 发布Redis Pub/Sub通知
+  5. 所有服务清除缓存
+- 回滚: 从历史记录恢复到指定版本tgreSQL
+- 变更通知: Redis Pub/Sub广播
+- 版本控制: PostgreSQL记录历史
+
+#### 步骤32: admin-svc - 操作审计（告警）
+**文件**: `server/services/admin-svc/internal/service/audit_service.go`
+- 记录结构化日志（含RequestID）
+- 异常检测:
+  - 1小时内禁用20个用户
+  - 非工作时间修改JWT配置
+  - 连续登录失败
+- 告警通知: Slack Webhook / Email
+
+#### 步骤33: admin-svc - 数据统计（聚合+实时）
+**文件**: `server/services/admin-svc/internal/service/stats_service.go`
+- 定时聚合: Cron每日凌晨计算DailyStats
+- 实时指标: Redis存储当日数据
+- Dashboard: 读取聚合表（秒级响应）
+
+#### 步骤34: admin-svc - 审计日志导出
+**文件**: `server/services/admin-svc/internal/handler/export_handler.go`
+- CSV导出
+- Excel导出（使用 excelize 库）
+- 支持日期范围筛选
+
+---
+
+### 阶段7: 基础设施集成（第11周）
+
+#### 步骤35: Consul部署与集成
+- Consul服务器集群（3节点）
+- 所有服务注册
+- 健康检查配置
+- KV Store配置迁移
+
+#### 步骤36: OpenTelemetry集成
+- OTel Collector部署
+- 所有服务注入TraceID
+- Jaeger后端配置
+- Grafana集成
+
+#### 步骤37: 监控告警
+- Prometheus配置
+- Grafana Dashboard
+- AlertManager规则
+- PagerDuty集成
+
+#### 步骤38: 日志聚合
+- Elasticsearch部署
+- Logstash配置
+- Kibana Dashboard
+- 日志保留策略（30天）
+
+---
+
+### 阶段8: 客户端适配（第12周）
+
+#### 步骤39: Flutter客户端适配
+- 新API对接
+- WebSocket重连逻辑（指数退避）
+- 离线消息拉取
+- 设备指纹上报
+
+#### 步骤40: React管理后台适配
+- 新API对接
+- 配置管理界面（版本控制）
+- 审计日志增强（异常高亮）
+- 数据统计图表
+
+---
+
+### 阶段9: 测试与优化（第13周）
+
+#### 步骤41: 单元测试
+- 所有服务单元测试覆盖率 ≥ 80%
+- Mock外部依赖
+
+#### 步骤42: 集成测试
+- 端到端流程测试
+- WebSocket连接测试
+- Fallback链测试
+
+#### 步骤43: 性能测试
+- 压测工具: k6
+- 目标:
+  - 登录QPS: 1000
+  - 播放URL QPS: 5000
+  - WebSocket并发: 10000
+  - P99延迟 < 200ms
+
+#### 步骤44: 混沌测试
+- 模拟网络故障
+- 模拟数据库宕机
+- 模拟Redis故障
+- 验证降级策略
+
+---
+
+### 阶段10: 部署上线（第14周）
+
+#### 步骤45: Kubernetes部署
+- 所有服务容器化
+- K8s Deployment配置
+- HPA自动扩缩容
+- Ingress配置
+
+#### 步骤46: 生产环境准备
+- SSL证书配置（Let's Encrypt）
+- WAF配置（Cloudflare）
+- 备份策略验证
+- 灾难恢复演练
+
+#### 步骤47: 灰度发布
+- 10% 流量 → 新版本
+- 观察指标（错误率、延迟）
+- 逐步扩大至100%
+
+#### 步骤48: 运维文档
+- 部署文档
+- 故障排查手册
+- API文档（Swagger）
+- 架构决策记录（ADR）
+
+---
+
+## 5. 逐步执行
+
+### 📍 当前步骤: 步骤0 - Protobuf接口定义 + gRPC封装层
+
+#### 🎯 目标
+建立服务间通信的基础设施：
+1. 定义所有服务的 gRPC 接口（.proto文件）
+2. 实现 gRPC 客户端/服务器封装层  
+3. 实现拦截器（日志、追踪、恢复）
+4. 为后续所有服务提供高性能、类型安全的RPC通信基础
+
+#### 🛠️ 技术栈
+- Go 1.23.0
+- Protocol Buffers v3
+- gRPC 1.60.0
+- 依赖:
+  - `google.golang.org/grpc`
+  - `google.golang.org/protobuf`
+  - `go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc`
+
+#### 📐 架构决策
+
+**混合通信架构**:
+```
+客户端(Flutter/React)
+      ↓
+  HTTP REST + JSON
+  (易用性优先)
+      ↓
+   proxy-svc (API网关)
+      ↓
+  gRPC + Protobuf  
+  (性能优先)
+      ↓
+auth-svc / user-svc / sync-svc
+```
+
+**为什么选择 gRPC:**
+1. **性能**: Protobuf序列化比JSON快10x，HTTP/2多路复用
+2. **类型安全**: .proto自动生成代码，编译时发现错误
+3. **流式传输**: 支持双向流，适合实时场景
+4. **维护性**: 接口定义即文档，减少沟通成本
+
+**预期收益**:
+- Token验证延迟: 50ms → 5ms (**10x提升**)
+- 服务间QPS: 2000 → 15000 (**7.5x提升**)
+- 序列化开销: 1ms → 0.1ms (**10x提升**)
+
+#### 📁 文件结构
+```
+server/shared/pkg/crypto/
+├── aes.go          # AES加密解密
+├── hash.go         # 密码哈希（Argon2id）
+├── keygen.go       # 密钥生成
+├── mask.go         # 敏感数据脱敏（新增）
+├── aes_test.go     # AES单元测试
+├── hash_test.go    # 哈希单元测试
+├── keygen_test.go  # 密钥生成测试
+├── mask_test.go    # 脱敏测试
+└── doc.go          # 包文档
+```
+
+#### 🏗️ 接口定义
+
+```go
+package crypto
+
+// ===== AES加密 =====
+
+// EncryptAES256GCM 使用AES-256-GCM加密数据
+// key必须是32字节（256-bit）
+// 返回格式: nonce(12字节) + ciphertext + tag(16字节)
+func EncryptAES256GCM(plaintext, key []byte) ([]byte, error)
+
+// DecryptAES256GCM 使用AES-256-GCM解密数据
+func DecryptAES256GCM(ciphertext, key []byte) ([]byte, error)
+
+// ===== 密码哈希 =====
+
+// HashPassword 使用Argon2id哈希密码
+// 参数: time=1, memory=64MB, threads=4
+// 返回格式: $argon2id$v=19$m=65536,t=1,p=4$<salt>$<hash>
+func HashPassword(password string) (string, error)
+
+// VerifyPassword 验证密码是否匹配哈希
+func VerifyPassword(password, hash string) (bool, error)
+
+// ===== 密钥生成 =====
+
+// GenerateRandomKey 生成指定长度的随机密钥
+func GenerateRandomKey(size int) ([]byte, error)
+
+// GenerateJWTSecret 生成JWT密钥（256-bit，Base64编码）
+func GenerateJWTSecret() (string, error)
+
+// GenerateAESKey 生成AES-256密钥（32字节）
+func GenerateAESKey() ([]byte, error)
+
+// ===== 敏感数据脱敏（新增）=====
+
+// MaskPhone 脱敏手机号: 13812345678 → 138****5678
+func MaskPhone(phone string) string
+
+// MaskEmail 脱敏邮箱: user@example.com → u***@example.com
+func MaskEmail(email string) string
+
+// MaskToken 脱敏Token: 只保留前8位和后8位
+func MaskToken(token string) string
+
+// MaskIDCard 脱敏身份证号: 显示前6位和后4位
+func MaskIDCard(idCard string) string
+```
+
+#### ⚠️ 错误定义
+
+```go
+var (
+    ErrInvalidKeySize    = errors.New("crypto: invalid key size, must be 32 bytes for AES-256")
+    ErrDecryptionFailed  = errors.New("crypto: decryption failed, ciphertext authentication failed")
+    ErrInvalidHashFormat = errors.New("crypto: invalid hash format, expected argon2id format")
+    ErrEmptyData         = errors.New("crypto: input data is empty")
+    ErrShortCiphertext   = errors.New("crypto: ciphertext too short")
+)
+```
+
+#### 📝 实现要点
+
+1. **AES-256-GCM**:
+   - Nonce使用`crypto/rand`生成（12字节）
+   - 每次加密使用不同Nonce（防止重放）
+   - 返回格式: `nonce || ciphertext || tag`
+
+2. **Argon2id**:
+   - 参数: `time=1, memory=64*1024 KB, threads=4, keyLen=32`
+   - Salt: 16字节随机生成
+   - 格式兼容 PHC String Format
+
+3. **脱敏规则**:
+   - 手机号: 保留前3位和后4位
+   - 邮箱: 用户名只显示首字母
+   - Token: 只显示前8位和后8位
+   - 身份证: 前6位和后4位
+
+4. **安全考量**:
+   - 使用`crypto/subtle.ConstantTimeCompare`防止时序攻击
+   - 密钥从`crypto/rand`生成，不使用`math/rand`
+   - 哈希比较前先验证格式
+
+#### ✅ 完成标准
+
+**Protobuf定义**:
+- [ ] auth.proto 完整定义(4个RPC方法)
+- [ ] user.proto 完整定义(9个RPC方法)
+- [ ] sync.proto 完整定义(3个RPC方法)
+- [ ] admin.proto 完整定义(管理接口)
+- [ ] 代码生成成功(`make proto-gen`)
+- [ ] 生成的Go代码无编译错误
+
+**gRPC工具库**:
+- [ ] 客户端工具实现(连接池、超时、重试)
+- [ ] 服务器工具实现(配置、优雅关闭)
+- [ ] 日志拦截器(结构化日志 + RequestID)
+- [ ] 追踪拦截器(OpenTelemetry集成)
+- [ ] 恢复拦截器(Panic捕获 + 日志)
+- [ ] 错误转换工具(Status ↔ 业务错误)
+
+**测试**:
+- [ ] 单元测试覆盖率 ≥ 80%
+- [ ] Mock服务器/客户端测试
+- [ ] 拦截器正确执行
+- [ ] 错误传播正确
+- [ ] Panic被捕获
+
+**性能验证**:
+- [ ] gRPC调用延迟 < 5ms(同机房)
+- [ ] 单连接QPS > 10000(简单RPC)
+- [ ] 压测: 1000并发稳定运行
+- [ ] 内存无泄漏
+
+**文档**:
+- [ ] .proto文件注释完整
+- [ ] gRPC工具库使用文档
+- [ ] 示例代码(客户端+服务端)
+
+#### 🔍 风险点
+
+1. **接口设计不当**: Protobuf接口后期难改，需充分评审
+2. **版本兼容性**: 接口变更必须向后兼容(添加字段，不删除)
+3. **性能未达预期**: 不当使用导致性能不如HTTP(如频繁重连)
+4. **调试困难**: gRPC需专用工具(grpcurl、BloomRPC)
+5. **服务发现故障**: Consul异常导致服务不可用
+6. **连接泄漏**: 客户端未正确关闭连接
+7. **消息过大**: 超过默认4MB限制
+
+**缓解措施**:
+- 接口设计阶段多轮评审
+- 完善的集成测试
+- 监控gRPC连接数、延迟、错误率
+- 开发环境启用Reflection(方便调试)
+- 连接使用defer关闭
+
+---
+
+💬 **回复"继续"开始实现步骤0（Protobuf定义 + gRPC封装），完成后将进入步骤1（crypto工具库）。或回复"修改 [步骤号]"调整设计。**
